@@ -1,5 +1,6 @@
 use std::{
     collections::VecDeque,
+    str::FromStr,
     time::{Duration, Instant, SystemTime},
 };
 
@@ -11,7 +12,7 @@ use crate::{
     signaling::{
         SignalingMessage,
         message::PubkeyPayload,
-        wire::{WireFrame, WirePrefix, WireRecipient, compose_frame, parse_frame},
+        wire::{WireFrame, WirePrefix, WireRecipient},
     },
 };
 
@@ -26,7 +27,7 @@ pub struct SignalingLayer {
     transmit: VecDeque<String>,
     events: VecDeque<SignalingEvent>,
 
-    is_host: bool,
+    role: WireRecipient,
 
     handshake_key: HandshakeKey,
     local_key: DecryptionKey,
@@ -104,7 +105,7 @@ impl SignalingLayer {
             },
             transmit: VecDeque::new(),
             events: VecDeque::new(),
-            is_host: true,
+            role: WireRecipient::Host,
             handshake_key,
             local_key,
             capabilities,
@@ -131,7 +132,7 @@ impl SignalingLayer {
             phase: SignalingPhase::AwaitingHostKey { peer_key_hash },
             transmit: VecDeque::new(),
             events: VecDeque::new(),
-            is_host: false,
+            role: WireRecipient::Client,
             handshake_key,
             local_key,
             capabilities,
@@ -148,7 +149,7 @@ impl SignalingLayer {
     }
 
     /// Queues an application payload for the peer. Only valid once established.
-    pub fn send(&mut self, data: Value, now: Instant) -> Result<(), OpenLvError> {
+    pub fn send(&mut self, payload: Value, now: Instant) -> Result<(), OpenLvError> {
         let SignalingPhase::Established { peer, .. } = &self.phase else {
             return Err(OpenLvError::Signaling(
                 "cannot send before signaling is established".into(),
@@ -156,10 +157,7 @@ impl SignalingLayer {
         };
 
         let peer = peer.clone();
-        let msg = SignalingMessage::Data {
-            payload: data,
-            timestamp: self.unix_millis(now),
-        };
+        let msg = SignalingMessage::data(payload, self.unix_millis(now));
         let frame = self.encrypted_frame(&peer, msg)?;
         self.queue(frame);
         Ok(())
@@ -235,8 +233,8 @@ impl SignalingLayer {
     }
 
     fn on_message(&mut self, payload: &str, now: Instant) -> Result<(), OpenLvError> {
-        let frame = parse_frame(&payload)?;
-        if frame.recipient != WireRecipient::for_role(self.is_host) {
+        let frame = WireFrame::from_str(payload)?;
+        if frame.recipient != self.role {
             tracing::debug!("received message intended for other peer");
             return Ok(());
         }
@@ -256,7 +254,7 @@ impl SignalingLayer {
                 self.phase = SignalingPhase::AwaitingClientKey;
             }
             SignalingPhase::AwaitingClientKey => {
-                let expected_key = EncryptionKey::from_ciphertext(&frame.ciphertext)?;
+                let expected_key = EncryptionKey::from_ciphertext(&frame.payload)?;
                 let msg = self.decrypt_encrypted_frame(frame, None)?;
                 let peer_key = self.parse_pubkey_message(msg)?;
 
@@ -316,7 +314,7 @@ impl SignalingLayer {
                     }
                     //? The host repeats its capabilities until it receives ours, so a duplicate
                     //? means our reply was lost. Only the client answers, or the two would loop.
-                    SignalingMessage::Capabilities { .. } if !self.is_host => {
+                    SignalingMessage::Capabilities { .. } if self.role == WireRecipient::Client => {
                         let frame = self.encrypted_frame(&peer, self.caps_message(now))?;
                         self.queue(frame);
                     }
@@ -377,26 +375,20 @@ impl SignalingLayer {
     }
 
     fn flash_message(&self, now: Instant) -> SignalingMessage {
-        SignalingMessage::Flash {
-            payload: Value::Object(Default::default()),
-            timestamp: self.unix_millis(now),
-        }
+        SignalingMessage::flash(self.unix_millis(now))
     }
 
     fn pubkey_message(&self, now: Instant) -> SignalingMessage {
-        SignalingMessage::Pubkey {
-            payload: PubkeyPayload {
+        SignalingMessage::pubkey(
+            PubkeyPayload {
                 public_key: self.local_key.public_key().to_string().to_string(),
             },
-            timestamp: self.unix_millis(now),
-        }
+            self.unix_millis(now),
+        )
     }
 
     fn caps_message(&self, now: Instant) -> SignalingMessage {
-        SignalingMessage::Capabilities {
-            payload: self.capabilities.clone(),
-            timestamp: self.unix_millis(now),
-        }
+        SignalingMessage::capabilities(self.capabilities.clone(), self.unix_millis(now))
     }
 
     fn decrypt_handshake_frame(&self, frame: WireFrame) -> Result<SignalingMessage, OpenLvError> {
@@ -404,16 +396,8 @@ impl SignalingLayer {
             return Err(OpenLvError::InvalidFramePrefix);
         }
 
-        let plaintext = self.handshake_key.decrypt(&frame.ciphertext)?;
-        // TODO: Validate directly in deserialization
-        let msg: SignalingMessage = serde_json::from_str(&plaintext)?;
-        if !msg.validate().is_ok() {
-            return Err(OpenLvError::ProtocolViolation(
-                "invalid handshake message".into(),
-            ));
-        }
-
-        Ok(msg)
+        let plaintext = self.handshake_key.decrypt(&frame.payload)?;
+        Ok(serde_json::from_str(&plaintext)?)
     }
 
     fn decrypt_encrypted_frame(
@@ -425,44 +409,37 @@ impl SignalingLayer {
             return Err(OpenLvError::InvalidFramePrefix);
         }
 
-        let plaintext = self.local_key.decrypt(&frame.ciphertext, peer_key)?;
-        let msg: SignalingMessage = serde_json::from_str(&plaintext)?;
-        if !msg.validate().is_ok() {
-            return Err(OpenLvError::ProtocolViolation(
-                "invalid encrypted message".into(),
-            ));
-        }
-
-        Ok(msg)
+        let plaintext = self.local_key.decrypt(&frame.payload, peer_key)?;
+        Ok(serde_json::from_str(&plaintext)?)
     }
 
-    fn handshake_frame(&self, msg: SignalingMessage) -> Result<String, OpenLvError> {
-        let recipient = WireRecipient::for_role(!self.is_host);
+    fn handshake_frame(&self, msg: SignalingMessage) -> Result<WireFrame, OpenLvError> {
+        let recipient = self.role.other();
         let plaintext = serde_json::to_string(&msg)?;
         let ciphertext = self.handshake_key.encrypt(&plaintext)?;
 
-        Ok(compose_frame(WirePrefix::Handshake, recipient, ciphertext))
+        Ok(WireFrame::new(WirePrefix::Handshake, recipient, ciphertext))
     }
 
     fn encrypted_frame(
         &self,
         peer_key: &EncryptionKey,
         msg: SignalingMessage,
-    ) -> Result<String, OpenLvError> {
-        let recipient = WireRecipient::for_role(!self.is_host);
+    ) -> Result<WireFrame, OpenLvError> {
+        let recipient = self.role.other();
         let plaintext = serde_json::to_string(&msg)?;
         let ciphertext = self.local_key.encrypt(&plaintext, peer_key)?;
 
-        Ok(compose_frame(WirePrefix::Encrypted, recipient, ciphertext))
+        Ok(WireFrame::new(WirePrefix::Encrypted, recipient, ciphertext))
     }
 
-    fn queue(&mut self, frame: String) {
-        self.transmit.push_back(frame);
+    fn queue(&mut self, frame: WireFrame) {
+        self.transmit.push_back(frame.to_string());
     }
 
-    fn queue_repeating(&mut self, now: Instant, frame: String) {
-        self.transmit.push_back(frame.clone());
-        self.next_resend = Some((now + self.resend_interval, frame));
+    fn queue_repeating(&mut self, now: Instant, frame: WireFrame) {
+        self.transmit.push_back(frame.to_string());
+        self.next_resend = Some((now + self.resend_interval, frame.to_string()));
     }
 
     fn unix_millis(&self, now: Instant) -> u64 {
